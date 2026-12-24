@@ -9,7 +9,7 @@ from crypto_monitor_bot.services.market import MarketService, UnknownCoinError
 
 
 def _decimal(value: object, *, positive: bool) -> Decimal:
-    if isinstance(value, bool):
+    if isinstance(value, bool) or len(str(value)) > 80:
         raise ValueError("Invalid decimal")
     try:
         number = Decimal(str(value))
@@ -40,6 +40,8 @@ class Portfolio:
     realized_pnl_usd: Decimal
     total_market_value_usd: Decimal | None
     valuation_complete: bool
+    valuation_stale: bool = False
+    valuation_age_seconds: float = 0
 
 
 class TransactionStore(Protocol):
@@ -89,9 +91,16 @@ class PortfolioService:
             state[tx.coin_id] = (quantity, cost, realized)
         active = [coin_id for coin_id, (quantity, _, _) in state.items() if quantity > 0]
         prices = {}
+        stale = False
+        stale_age = 0.0
         if active:
             try:
-                prices = {p.coin_id: _decimal(p.value, positive=True) for p in await self.market.prices(active, "usd")}
+                from crypto_monitor_bot.services.market import MarketService
+                quotes = (await self.market.prices(active, "usd", allow_stale=True) if isinstance(self.market, MarketService)
+                          else await self.market.prices(active, "usd"))
+                stale = any(getattr(p, "stale", False) for p in quotes)
+                stale_age = max((getattr(p, "age_seconds", 0) for p in quotes), default=0)
+                prices = {p.coin_id: _decimal(p.value, positive=True) for p in quotes}
             except UnknownCoinError:
                 prices = {}
         values = {coin_id: state[coin_id][0] * prices[coin_id] for coin_id in active if coin_id in prices}
@@ -108,8 +117,12 @@ class PortfolioService:
                 (value - cost) / cost * 100 if value is not None and cost > 0 else None,
                 value / total * 100 if value is not None and total else None,
             ))
-        return Portfolio(tuple(positions), sum((x[2] for x in state.values()), Decimal(0)), total, complete)
+        return Portfolio(tuple(positions), sum((x[2] for x in state.values()), Decimal(0)), total, complete, stale, stale_age)
 
     async def favorite_prices(self, user_id: int, currency: str = "usd"):
         ids = await self.store.favorites(user_id)
-        return await self.market.prices(ids, currency) if ids else ()
+        if not ids:
+            return ()
+        from crypto_monitor_bot.services.market import MarketService
+        return (await self.market.prices(ids, currency, allow_stale=True) if isinstance(self.market, MarketService)
+                else await self.market.prices(ids, currency))

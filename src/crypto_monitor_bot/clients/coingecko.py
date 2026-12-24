@@ -1,6 +1,8 @@
 """Asynchronous CoinGecko Demo API client."""
 
 from collections.abc import Mapping, Sequence
+import asyncio
+import logging
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any
@@ -8,9 +10,17 @@ from urllib.parse import quote
 
 import httpx
 
+from .governor import RequestGovernor, RequestBudgetExceeded
+
+logger = logging.getLogger(__name__)
+
 
 class CoinGeckoError(Exception):
     """Base API error. Messages never include request headers or URLs."""
+
+
+class CoinGeckoBudgetError(CoinGeckoError):
+    """Local application request budget exhausted."""
 
 
 class CoinGeckoHTTPError(CoinGeckoError):
@@ -55,6 +65,8 @@ class CoinGeckoClient:
         *,
         timeout: float = 10.0,
         http_client: httpx.AsyncClient | None = None,
+        governor: RequestGovernor | None = None,
+        max_retries: int = 0,
     ) -> None:
         if not api_key:
             raise ValueError("CoinGecko API key is required")
@@ -62,7 +74,11 @@ class CoinGeckoClient:
             raise ValueError("timeout must be positive")
         self._http = http_client or httpx.AsyncClient(base_url=self.BASE_URL, timeout=timeout)
         self._owns_http = http_client is None
+        if max_retries < 0 or max_retries > 3:
+            raise ValueError("max_retries must be between 0 and 3")
         self._api_key = api_key
+        self._governor = governor
+        self._max_retries = max_retries
 
     async def __aenter__(self) -> "CoinGeckoClient":
         return self
@@ -75,18 +91,39 @@ class CoinGeckoClient:
             await self._http.aclose()
 
     async def _get(self, path: str, params: Mapping[str, Any] | None = None) -> Any:
-        try:
-            response = await self._http.get(
-                self.BASE_URL + path,
-                params=params,
-                headers={"x-cg-demo-api-key": self._api_key},
-            )
-        except httpx.RequestError:
-            raise CoinGeckoNetworkError("CoinGecko network request failed") from None
-        if response.status_code == 429:
-            raise CoinGeckoRateLimitError(_retry_after(response.headers.get("Retry-After")))
-        if response.is_error:
-            raise CoinGeckoHTTPError(response.status_code)
+        for attempt in range(self._max_retries + 1):
+            try:
+                if self._governor is None:
+                    response = await self._http.get(
+                        self.BASE_URL + path, params=params,
+                        headers={"x-cg-demo-api-key": self._api_key},
+                    )
+                else:
+                    async with self._governor.slot():
+                        response = await self._http.get(
+                            self.BASE_URL + path, params=params,
+                            headers={"x-cg-demo-api-key": self._api_key},
+                        )
+            except RequestBudgetExceeded:
+                raise CoinGeckoBudgetError("Local CoinGecko request budget reached") from None
+            except httpx.RequestError:
+                if attempt < self._max_retries:
+                    await asyncio.sleep(min(2 ** attempt, 4))
+                    continue
+                raise CoinGeckoNetworkError("CoinGecko network request failed") from None
+            if response.status_code == 429:
+                delay = _retry_after(response.headers.get("Retry-After"))
+                logger.warning("coingecko_rate_limited")
+                if attempt < self._max_retries and delay is not None and delay <= 5:
+                    await asyncio.sleep(delay)
+                    continue
+                raise CoinGeckoRateLimitError(delay)
+            if response.status_code in (500, 502, 503, 504) and attempt < self._max_retries:
+                await asyncio.sleep(min(2 ** attempt, 4))
+                continue
+            if response.is_error:
+                raise CoinGeckoHTTPError(response.status_code)
+            break
         try:
             data = response.json()
         except ValueError:

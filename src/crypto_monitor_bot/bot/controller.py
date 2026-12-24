@@ -2,18 +2,26 @@
 
 import asyncio
 import secrets
+import time
+from collections import deque
 from decimal import Decimal, InvalidOperation
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
 from crypto_monitor_bot.clients.coingecko import CoinGeckoError, CoinGeckoRateLimitError
-from crypto_monitor_bot.services.market import MarketDataError, UnknownCoinError
+from crypto_monitor_bot.services.market import MarketDataError, UnknownCoinError, MarketService
 from crypto_monitor_bot.storage.repositories import InsufficientBalanceError
 from .keyboards import keyboard
 from .formatting import fmt_number, fmt_time
 
 POPULAR = {"bitcoin", "ethereum", "solana", "toncoin"}
+MAX_INPUT_LENGTH = 256
+MAX_NUMBER_LENGTH = 80
+USER_REQUEST_LIMIT = 30
+USER_REQUEST_WINDOW = 60.0
+ALLOWED_ACTIONS = {"menu", "cancel", "back", "help", "alerts", "alert_create", "alert_active", "alert_history", "alert_cancel", "alert_usd", "alert_rub", "alert_above", "alert_below", "top", "market", "coin_bitcoin", "coin_ethereum", "coin_solana", "coin_manual", "price", "coin", "favorite_add", "favorite_remove", "buy", "sell", "days_1", "days_7", "days_30", "days_90", "portfolio", "history", "allocation", "pnl", "favorites", "favorite_list", "settings", "currency_usd", "currency_rub", "confirm"}
+
 COMMANDS = {"/start": "menu", "/menu": "menu", "/price": "price", "/top": "top",
             "/market": "market", "/coin": "coin", "/portfolio": "portfolio",
             "/favorites": "favorites", "/alerts": "alerts", "/settings": "settings", "/help": "help", "/cancel": "cancel"}
@@ -39,6 +47,20 @@ class BotController:
         self._states: dict[int, Dialog] = {}
         self._locks: dict[int, asyncio.Lock] = {}
         self._seen: set[tuple[int, str]] = set()
+        self._seen_order: deque[tuple[int, str]] = deque()
+        self._requests: dict[int, deque[float]] = {}
+
+    async def _market_call(self, method: str, *args):
+        call = getattr(self.market, method)
+        return await call(*args, allow_stale=True) if isinstance(self.market, MarketService) else await call(*args)
+
+    @staticmethod
+    def _freshness(value) -> str:
+        if getattr(value, "stale", False):
+            stamp = getattr(value, "fetched_at", None)
+            age = int(getattr(value, "age_seconds", 0) / 60)
+            return f"\n⚠️ Устаревшие данные. Получены: {fmt_time(stamp)}; возраст около {age} мин."
+        return ""
 
     def _reply(self, text: str, section: str = "navigation") -> BotReply:
         return BotReply(text, keyboard(section))
@@ -47,11 +69,31 @@ class BotController:
                      event_id: str | None = None, is_private: bool = True) -> BotReply:
         if not is_private:
             return BotReply("Бот работает только в личных сообщениях сообщества.")
+        if not isinstance(user_id, int) or isinstance(user_id, bool) or user_id <= 0:
+            return BotReply("")
+        if not isinstance(text, str) or len(text) > MAX_INPUT_LENGTH:
+            return self._reply("Сообщение слишком длинное.")
+        if payload is not None and (not isinstance(payload, dict) or set(payload) - {"action", "token"}
+                                    or payload.get("action") not in ALLOWED_ACTIONS
+                                    or ("token" in payload and (not isinstance(payload["token"], str)
+                                                               or len(payload["token"]) > 64))):
+            return self._reply("Кнопка недействительна. Откройте главное меню.", "menu")
         async with self._locks.setdefault(user_id, asyncio.Lock()):
+            now = time.monotonic()
+            requests = self._requests.setdefault(user_id, deque())
+            while requests and now - requests[0] >= USER_REQUEST_WINDOW:
+                requests.popleft()
+            if len(requests) >= USER_REQUEST_LIMIT:
+                return self._reply("Слишком много запросов. Попробуйте через минуту.")
+            requests.append(now)
             if event_id and (user_id, event_id) in self._seen:
                 return BotReply("")
             if event_id:
-                self._seen.add((user_id, event_id))
+                entry = (user_id, event_id)
+                self._seen.add(entry)
+                self._seen_order.append(entry)
+                if len(self._seen_order) > 10_000:
+                    self._seen.discard(self._seen_order.popleft())
             try:
                 return await self._handle(user_id, text.strip(), payload or {})
             except CoinGeckoRateLimitError:
@@ -113,13 +155,13 @@ class BotController:
             return self._reply("Введите целевую цену в выбранной валюте.")
         if action == "top":
             currency = await self.store.get_currency(user_id)
-            rows = await self.market.top10(currency.lower())
+            rows = await self._market_call("top10", currency.lower())
             lines = ["🏆 Топ-10 монет"] + [f"{r.rank or '—'}. {r.name} ({r.symbol.upper()}) · {fmt_number(r.price)} {currency} · кап. {fmt_number(r.market_cap)} · объём 24ч {fmt_number(r.volume_24h)} · 24ч {fmt_number(r.change_24h)}%" for r in rows]
-            return self._reply("\n".join(lines) + "\nИсточник: CoinGecko. Данные на момент запроса.")
+            return self._reply("\n".join(lines) + "\nИсточник: CoinGecko." + (self._freshness(rows[0]) if rows else ""))
         if action == "market":
             currency = await self.store.get_currency(user_id)
-            g = await self.market.global_overview(currency.lower())
-            return self._reply(f"🌐 Рынок · {currency}\nКапитализация: {fmt_number(g.total_market_cap)}\nОбъём 24ч: {fmt_number(g.total_volume_24h)}\nBTC: {fmt_number(g.btc_dominance)}% · ETH: {fmt_number(g.eth_dominance)}%\nАктивных монет: {fmt_number(g.active_cryptocurrencies)}\nИзменение капитализации 24ч (USD): {fmt_number(g.market_cap_change_24h)}%\nИсточник: CoinGecko. Данные на момент запроса.")
+            g = await self._market_call("global_overview", currency.lower())
+            return self._reply(f"🌐 Рынок · {currency}\nКапитализация: {fmt_number(g.total_market_cap)}\nОбъём 24ч: {fmt_number(g.total_volume_24h)}\nBTC: {fmt_number(g.btc_dominance)}% · ETH: {fmt_number(g.eth_dominance)}%\nАктивных монет: {fmt_number(g.active_cryptocurrencies)}\nИзменение капитализации 24ч (USD): {fmt_number(g.market_cap_change_24h)}%\nИсточник: CoinGecko." + self._freshness(g))
         if action in ("coin_bitcoin", "coin_ethereum", "coin_solana"):
             return await self._handle_input(user_id, action.removeprefix("coin_"))
         if action == "coin_manual":
@@ -144,17 +186,18 @@ class BotController:
                 lines = [f"{fmt_time(t.occurred_at)} · {t.side} {t.quantity} {t.coin_id} × {t.price} USD · комиссия {t.fee} USD" for t in transactions]
                 return self._reply("\n".join(lines) or "История пуста.", "portfolio")
             lines = [f"{p.coin_id}: {p.quantity} · стоимость {fmt_number(p.market_value)} USD · доля {fmt_number(p.allocation_percent)}% · реализовано {p.realized_pnl_usd} USD · нереализовано {fmt_number(p.unrealized_pnl_usd)} USD" for p in report.positions]
-            return self._reply(("\n".join(lines) or "Портфель пуст.") + ("\nОценка неполная." if not report.valuation_complete else ""), "portfolio")
+            return self._reply(("\n".join(lines) or "Портфель пуст.") + ("\nОценка неполная." if not report.valuation_complete else "") + (f"\n⚠️ Оценка по устаревшим ценам, возраст около {int(report.valuation_age_seconds / 60)} мин." if report.valuation_stale else ""), "portfolio")
         if action in ("favorites", "favorite_list"):
             ids = await self.store.favorites(user_id)
             if not ids:
                 return self._reply("Избранное пусто.", "favorites")
             currency = await self.store.get_currency(user_id)
             try:
-                prices = {p.coin_id: p.value for p in await self.portfolio.favorite_prices(user_id, currency.lower())}
+                quotes = await self.portfolio.favorite_prices(user_id, currency.lower())
+                prices = {p.coin_id: p for p in quotes}
             except MarketDataError:
                 prices = {}
-            return self._reply("⭐ Избранное\n" + "\n".join(f"{coin_id}: {fmt_number(prices.get(coin_id))} {currency}" for coin_id in ids) + "\nИсточник: CoinGecko. Данные на момент запроса.", "favorites")
+            return self._reply("⭐ Избранное\n" + "\n".join(f"{coin_id}: {fmt_number(prices[coin_id].value) if coin_id in prices else 'недоступно'} {currency}" for coin_id in ids) + "\nИсточник: CoinGecko." + ("\n⚠️ Часть цен устарела. " + "; ".join(f"{p.coin_id}: {fmt_time(p.fetched_at)}, возраст {int(p.age_seconds / 60)} мин." for p in prices.values() if getattr(p, "stale", False)) if any(getattr(p, "stale", False) for p in prices.values()) else ""), "favorites")
         if action == "settings":
             return self._reply(f"Валюта отображения: {await self.store.get_currency(user_id)}", "settings")
         if action in ("currency_usd", "currency_rub"):
@@ -203,9 +246,9 @@ class BotController:
                 return self._reply("Выберите валюту порога: USD или RUB.", "alert_currency")
             if kind == "price":
                 currency = await self.store.get_currency(user_id)
-                price = (await self.market.prices([coin_id], currency.lower()))[0]
+                price = (await self._market_call("prices", [coin_id], currency.lower()))[0]
                 self._states.pop(user_id, None)
-                return self._reply(f"{coin_id}: {fmt_number(price.value)} {currency}\nИсточник: CoinGecko. Данные на момент запроса.")
+                return self._reply(f"{coin_id}: {fmt_number(price.value)} {currency}\nИсточник: CoinGecko.{self._freshness(price)}")
             if kind == "coin":
                 state.step = "coin_period"
                 state.data["coin_id"] = coin_id
@@ -233,6 +276,8 @@ class BotController:
             self._states.pop(user_id, None)
             return self._reply("Уведомление отменено." if removed else "Активное уведомление не найдено.", "alerts")
         if state.step == "alert_target":
+            if len(text) > MAX_NUMBER_LENGTH:
+                return self._reply("Число слишком длинное.")
             try:
                 target = Decimal(text)
                 if not target.is_finite() or target <= 0:
@@ -246,6 +291,8 @@ class BotController:
             operator = "≥" if data["condition"] == "ABOVE_OR_EQUAL" else "≤"
             return BotReply(f"Проверьте уведомление: {data['coin_id']} {operator} {target} {data['currency']}. Подтвердите или отмените.", keyboard("confirm", token=state.token))
         if state.step in ("trade_quantity", "trade_price", "trade_fee"):
+            if len(text) > MAX_NUMBER_LENGTH:
+                return self._reply("Число слишком длинное.")
             from crypto_monitor_bot.services.portfolio import _decimal
             try:
                 value = _decimal(text, positive=state.step != "trade_fee")
@@ -267,6 +314,6 @@ class BotController:
 
     async def _analysis(self, user_id: int, coin_id: str, days: int) -> BotReply:
         currency = await self.store.get_currency(user_id)
-        data = await self.market.coin_analysis(coin_id, currency.lower(), days)
+        data = await self._market_call("coin_analysis", coin_id, currency.lower(), days)
         self._states.pop(user_id, None)
-        return self._reply(f"📈 {data.coin.name} ({data.coin.symbol.upper()}) · {currency}\nЦена: {fmt_number(data.price)}\nКапитализация: {fmt_number(data.market_cap)}\nОбъём 24ч: {fmt_number(data.volume_24h)}\nМакс/мин 24ч: {fmt_number(data.high_24h)} / {fmt_number(data.low_24h)}\nИзменение 24ч: {fmt_number(data.change_24h)}%\n7д: {fmt_number(data.change_7d.value if data.change_7d else None)}% (расчётное)\n30д: {fmt_number(data.change_30d.value if data.change_30d else None)}% (расчётное)\nИстория: {days} дн., {len(data.history)} точек\nОбновлено: {fmt_time(data.last_updated)}\nИсточник: CoinGecko.")
+        return self._reply(f"📈 {data.coin.name} ({data.coin.symbol.upper()}) · {currency}\nЦена: {fmt_number(data.price)}\nКапитализация: {fmt_number(data.market_cap)}\nОбъём 24ч: {fmt_number(data.volume_24h)}\nМакс/мин 24ч: {fmt_number(data.high_24h)} / {fmt_number(data.low_24h)}\nИзменение 24ч: {fmt_number(data.change_24h)}%\n7д: {fmt_number(data.change_7d.value if data.change_7d else None)}% (расчётное)\n30д: {fmt_number(data.change_30d.value if data.change_30d else None)}% (расчётное)\nИстория: {days} дн., {len(data.history)} точек\nОбновлено: {fmt_time(data.last_updated)}\nИсточник: CoinGecko.{self._freshness(data)}")

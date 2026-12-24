@@ -7,6 +7,8 @@ from typing import Any
 from vkbottle import Bot
 
 from crypto_monitor_bot.clients.coingecko import CoinGeckoClient
+from crypto_monitor_bot.clients.governor import RequestGovernor
+from crypto_monitor_bot.cache import MarketCache
 from crypto_monitor_bot.config import Settings
 from crypto_monitor_bot.bot.formatting import split_message
 from crypto_monitor_bot.services.market import MarketService
@@ -68,8 +70,13 @@ async def run() -> None:
     database = Database(settings.database_path)
     await database.initialize()
     repository = Repository(database)
-    async with CoinGeckoClient(settings.coingecko_api_key, timeout=settings.coingecko_timeout_seconds) as api:
-        market = MarketService(api)
+    governor = RequestGovernor(settings.database_path, requests_per_minute=settings.api_requests_per_minute,
+                               daily_budget=settings.api_daily_budget, max_parallel=settings.api_max_parallel)
+    await governor.initialize()
+    cache = MarketCache(max_size=settings.cache_max_entries, stale_max_age=settings.cache_stale_max_seconds)
+    async with CoinGeckoClient(settings.coingecko_api_key, timeout=settings.coingecko_timeout_seconds,
+                               governor=governor, max_retries=1) as api:
+        market = MarketService(api, cache=cache)
         portfolio = PortfolioService(repository, market)
         from crypto_monitor_bot.bot.controller import BotController
 

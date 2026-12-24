@@ -1,11 +1,15 @@
 """One-shot price alerts, polling, and durable delivery."""
 
 import asyncio
+import logging
 from datetime import datetime, timezone, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Protocol
 
 from crypto_monitor_bot.clients.coingecko import CoinGeckoError, CoinGeckoRateLimitError
+
+
+logger = logging.getLogger(__name__)
 
 
 class AlertMarket(Protocol):
@@ -17,7 +21,7 @@ class AlertSender(Protocol):
 
 
 def _price(value: object) -> Decimal:
-    if isinstance(value, bool):
+    if isinstance(value, bool) or len(str(value)) > 80:
         raise ValueError("Invalid target price")
     try:
         result = Decimal(str(value))
@@ -43,6 +47,8 @@ class AlertService:
         prices = await self.market.prices([coin_id], currency.lower())
         if not prices:
             raise ValueError("CoinGecko ID has no price")
+        if getattr(prices[0], "stale", False):
+            raise ValueError("Current price unavailable")
         actual = _price(prices[0].value)
         alert = await self.repository.create_alert(user_id, coin_id, target, currency, condition)
         met = actual >= target if condition == "ABOVE_OR_EQUAL" else actual <= target
@@ -71,7 +77,7 @@ class AlertService:
                         if hasattr(self.market, "prices_multi"):
                             fetched = await self.market.prices_multi(batch, currencies)
                             prices = {(coin_id, currency): _price(item.value)
-                                      for (coin_id, currency), item in fetched.items() if item is not None}
+                                      for (coin_id, currency), item in fetched.items() if item is not None and not getattr(item, "stale", False)}
                         else:
                             prices = {}
                             for currency in currencies:
@@ -80,6 +86,8 @@ class AlertService:
                                     continue
                                 result = await self.market.prices(currency_ids, currency)
                                 for item in result:
+                                    if getattr(item, "stale", False):
+                                        continue
                                     try:
                                         prices[(item.coin_id, currency)] = _price(item.value)
                                     except ValueError:
@@ -94,7 +102,9 @@ class AlertService:
                             continue
                         met = actual >= alert.target_price if alert.condition == "ABOVE_OR_EQUAL" else actual <= alert.target_price
                         if met:
-                            await self.repository.trigger_alert(alert.id, actual, datetime.now(timezone.utc))
+                            triggered = await self.repository.trigger_alert(alert.id, actual, datetime.now(timezone.utc))
+                            if triggered:
+                                logger.info("price_alert_triggered")
             if self.sender:
                 await self.deliver_pending()
 
@@ -116,12 +126,14 @@ class AlertService:
                 permanent = permanent or claimed.delivery_attempts >= 3
                 retry_at = None if permanent else datetime.now(timezone.utc) + timedelta(seconds=30 * 2 ** (claimed.delivery_attempts - 1))
                 await self.repository.mark_delivery_failure(claimed.id, permanent=permanent, retry_at=retry_at)
+                logger.warning("price_alert_delivery_failed", extra={"permanent": permanent})
             else:
                 await self.repository.mark_delivered(claimed.id)
+                logger.info("price_alert_delivered")
 
 
 class AlertWorker:
-    def __init__(self, service: AlertService, interval_seconds: float = 300):
+    def __init__(self, service: AlertService, interval_seconds: float = 600):
         if interval_seconds <= 0:
             raise ValueError("Alert interval must be positive")
         self.service, self.interval_seconds = service, interval_seconds
@@ -146,9 +158,10 @@ class AlertWorker:
             try:
                 await self.service.check_once()
             except CoinGeckoRateLimitError as error:
+                logger.warning("price_alert_api_rate_limited")
                 delay = max(delay, error.retry_after or delay)
             except Exception:
-                pass
+                logger.error("price_alert_worker_failed")
             try:
                 await asyncio.wait_for(self._stop.wait(), timeout=delay)
             except asyncio.TimeoutError:

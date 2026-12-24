@@ -12,7 +12,12 @@ class Settings:
     coingecko_timeout_seconds: float = 10.0
     vk_bot_token: str | None = None
     database_path: str = "crypto_monitor_bot.sqlite3"
-    alert_check_interval_seconds: float = 300.0
+    alert_check_interval_seconds: float = 600.0
+    api_requests_per_minute: int = 20
+    api_daily_budget: int = 500
+    api_max_parallel: int = 4
+    cache_max_entries: int = 2048
+    cache_stale_max_seconds: int = 3600
 
     @classmethod
     def from_env(cls, *, require_vk_token: bool = False) -> "Settings":
@@ -26,7 +31,14 @@ class Settings:
         timeout = float(os.getenv("COINGECKO_TIMEOUT_SECONDS", "10"))
         if timeout <= 0:
             raise ValueError("COINGECKO_TIMEOUT_SECONDS must be positive")
-        interval = float(os.getenv("ALERT_CHECK_INTERVAL_SECONDS", "300"))
+        interval = float(os.getenv("ALERT_CHECK_INTERVAL_SECONDS", "600"))
         if interval <= 0:
             raise ValueError("ALERT_CHECK_INTERVAL_SECONDS must be positive")
-        return cls(key, timeout, token, os.getenv("DATABASE_PATH", "crypto_monitor_bot.sqlite3"), interval)
+        limits = [int(os.getenv(name, default)) for name, default in (
+            ("API_REQUESTS_PER_MINUTE", "20"), ("API_DAILY_BUDGET", "500"),
+            ("API_MAX_PARALLEL", "4"), ("CACHE_MAX_ENTRIES", "2048"),
+            ("CACHE_STALE_MAX_SECONDS", "3600"),
+        )]
+        if any(value <= 0 for value in limits):
+            raise ValueError("API and cache limits must be positive")
+        return cls(key, timeout, token, os.getenv("DATABASE_PATH", "crypto_monitor_bot.sqlite3"), interval, *limits)
