@@ -20,6 +20,7 @@ def test_keyboards_and_formatting():
 
 
 def test_missing_vk_token(monkeypatch):
+    monkeypatch.setattr('crypto_monitor_bot.config.load_dotenv', lambda: None)
     monkeypatch.delenv('VK_BOT_TOKEN', raising=False)
     with pytest.raises(ValueError, match='VK_BOT_TOKEN'):
         Settings.from_env(require_vk_token=True)
