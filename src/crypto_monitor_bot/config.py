@@ -12,6 +12,7 @@ class Settings:
     coingecko_timeout_seconds: float = 10.0
     vk_bot_token: str | None = None
     database_path: str = "crypto_monitor_bot.sqlite3"
+    alert_check_interval_seconds: float = 300.0
 
     @classmethod
     def from_env(cls, *, require_vk_token: bool = False) -> "Settings":
@@ -25,4 +26,7 @@ class Settings:
         timeout = float(os.getenv("COINGECKO_TIMEOUT_SECONDS", "10"))
         if timeout <= 0:
             raise ValueError("COINGECKO_TIMEOUT_SECONDS must be positive")
-        return cls(key, timeout, token, os.getenv("DATABASE_PATH", "crypto_monitor_bot.sqlite3"))
+        interval = float(os.getenv("ALERT_CHECK_INTERVAL_SECONDS", "300"))
+        if interval <= 0:
+            raise ValueError("ALERT_CHECK_INTERVAL_SECONDS must be positive")
+        return cls(key, timeout, token, os.getenv("DATABASE_PATH", "crypto_monitor_bot.sqlite3"), interval)

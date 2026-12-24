@@ -11,6 +11,7 @@ from crypto_monitor_bot.config import Settings
 from crypto_monitor_bot.bot.formatting import split_message
 from crypto_monitor_bot.services.market import MarketService
 from crypto_monitor_bot.services.portfolio import PortfolioService
+from crypto_monitor_bot.services.alerts import AlertService, AlertWorker
 from crypto_monitor_bot.storage.database import Database
 from crypto_monitor_bot.storage.repositories import Repository
 
@@ -53,6 +54,14 @@ def create_bot(controller: Any, token: str) -> Bot:
     return bot
 
 
+class VKAlertSender:
+    def __init__(self, bot: Bot):
+        self.bot = bot
+
+    async def send(self, user_id: int, text: str, random_id: int) -> None:
+        await self.bot.api.messages.send(user_id=user_id, message=text, random_id=random_id)
+
+
 async def run() -> None:
     """Build dependencies, then run VKBottle Long Poll until shutdown."""
     settings = Settings.from_env(require_vk_token=True)
@@ -64,11 +73,16 @@ async def run() -> None:
         portfolio = PortfolioService(repository, market)
         from crypto_monitor_bot.bot.controller import BotController
 
-        controller = BotController(market, portfolio, repository)
+        alerts = AlertService(repository, market)
+        controller = BotController(market, portfolio, repository, alerts)
         bot = create_bot(controller, settings.vk_bot_token)
+        alerts.sender = VKAlertSender(bot)
+        worker = AlertWorker(alerts, settings.alert_check_interval_seconds)
+        worker.start()
         try:
             await bot.run_polling()
         finally:
+            await worker.stop()
             await bot.api.http_client.close()
 
 

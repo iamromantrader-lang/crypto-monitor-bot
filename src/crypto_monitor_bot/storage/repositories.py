@@ -167,3 +167,188 @@ class Repository:
                 await db.rollback()
                 raise
         return currency
+
+
+class AlertLimitError(ValueError):
+    pass
+
+
+@dataclass(frozen=True)
+class PriceAlert:
+    id: int
+    user_id: int
+    coin_id: str
+    target_price: Decimal
+    currency: str
+    condition: str
+    status: str
+    created_at: datetime
+    triggered_at: datetime | None
+    trigger_price: Decimal | None
+    delivery_status: str
+    delivery_attempts: int
+    random_id: int | None
+    next_delivery_at: datetime | None
+
+
+def _alert(row) -> PriceAlert:
+    return PriceAlert(
+        row['id'], row['vk_user_id'], row['coin_id'], Decimal(row['target_price']),
+        row['currency'], row['condition'], row['status'],
+        datetime.fromisoformat(row['created_at']),
+        datetime.fromisoformat(row['triggered_at']) if row['triggered_at'] else None,
+        Decimal(row['trigger_price']) if row['trigger_price'] is not None else None,
+        row['delivery_status'], row['delivery_attempts'], row['random_id'],
+        datetime.fromisoformat(row['next_delivery_at']) if row['next_delivery_at'] else None,
+    )
+
+
+def _validate_alert(currency: str, condition: str) -> tuple[str, str]:
+    if not isinstance(currency, str) or currency.upper() not in ('USD', 'RUB'):
+        raise ValueError('Currency must be USD or RUB')
+    if condition not in ('ABOVE_OR_EQUAL', 'BELOW_OR_EQUAL'):
+        raise ValueError('Invalid alert condition')
+    return currency.upper(), condition
+
+
+async def _create_alert(self: Repository, user_id: int, coin_id: str, target_price: Decimal,
+                        currency: str, condition: str, created_at: datetime | None = None) -> PriceAlert:
+    import re
+    user_id, coin_id = _user_id(user_id), _coin_id(coin_id)
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", coin_id):
+        raise ValueError("Invalid CoinGecko ID")
+    _decimal(target_price, positive=True)
+    currency, condition = _validate_alert(currency, condition)
+    stamp = _time(created_at)
+    async with self.db.connect() as db:
+        await db.execute('BEGIN IMMEDIATE')
+        try:
+            await self._ensure_user(db, user_id)
+            count = await (await db.execute(
+                "SELECT COUNT(*) FROM price_alerts WHERE vk_user_id=? AND status='ACTIVE'", (user_id,)
+            )).fetchone()
+            if count[0] >= 20:
+                raise AlertLimitError('Maximum 20 active alerts per user')
+            cursor = await db.execute('''INSERT INTO price_alerts
+                (vk_user_id,coin_id,target_price,currency,condition,created_at)
+                VALUES (?,?,?,?,?,?)''',
+                (user_id, coin_id, str(target_price), currency, condition, stamp.isoformat()))
+            row = await (await db.execute('SELECT * FROM price_alerts WHERE id=?', (cursor.lastrowid,))).fetchone()
+            await db.commit()
+            return _alert(row)
+        except BaseException:
+            await db.rollback()
+            raise
+
+
+async def _active_alerts(self: Repository, user_id: int | None = None) -> tuple[PriceAlert, ...]:
+    query = "SELECT * FROM price_alerts WHERE status='ACTIVE'"
+    params = ()
+    if user_id is not None:
+        query += ' AND vk_user_id=?'
+        params = (_user_id(user_id),)
+    query += ' ORDER BY id'
+    async with self.db.connect() as db:
+        return tuple(_alert(row) for row in await (await db.execute(query, params)).fetchall())
+
+
+async def _alert_history(self: Repository, user_id: int) -> tuple[PriceAlert, ...]:
+    async with self.db.connect() as db:
+        rows = await (await db.execute(
+            "SELECT * FROM price_alerts WHERE vk_user_id=? AND status='TRIGGERED' ORDER BY id DESC",
+            (_user_id(user_id),),
+        )).fetchall()
+        return tuple(_alert(row) for row in rows)
+
+
+async def _cancel_alert(self: Repository, user_id: int, alert_id: int) -> bool:
+    async with self.db.connect() as db:
+        cursor = await db.execute(
+            "UPDATE price_alerts SET status='CANCELLED' WHERE id=? AND vk_user_id=? AND status='ACTIVE'",
+            (alert_id, _user_id(user_id)),
+        )
+        await db.commit()
+        return cursor.rowcount == 1
+
+
+async def _trigger_alert(self: Repository, alert_id: int, trigger_price: Decimal,
+                         triggered_at: datetime | None = None) -> PriceAlert | None:
+    _decimal(trigger_price, positive=True)
+    stamp = _time(triggered_at).isoformat()
+    async with self.db.connect() as db:
+        await db.execute('BEGIN IMMEDIATE')
+        try:
+            cursor = await db.execute('''UPDATE price_alerts SET status='TRIGGERED',
+                triggered_at=?,trigger_price=?,delivery_status='PENDING',next_delivery_at=?,random_id=id
+                WHERE id=? AND status='ACTIVE' ''',
+                (stamp, str(trigger_price), stamp, alert_id))
+            row = await (await db.execute('SELECT * FROM price_alerts WHERE id=?', (alert_id,))).fetchone()
+            await db.commit()
+            return _alert(row) if cursor.rowcount == 1 else None
+        except BaseException:
+            await db.rollback()
+            raise
+
+
+async def _pending_deliveries(self: Repository, now: datetime | None = None) -> tuple[PriceAlert, ...]:
+    stamp = _time(now).isoformat()
+    async with self.db.connect() as db:
+        rows = await (await db.execute('''SELECT * FROM price_alerts WHERE
+            (delivery_status='PENDING' AND (next_delivery_at IS NULL OR next_delivery_at<=?))
+            OR (delivery_status='SENDING' AND lease_until<=?) ORDER BY id''', (stamp, stamp))).fetchall()
+        return tuple(_alert(row) for row in rows)
+
+
+async def _claim_delivery(self: Repository, alert_id: int, now: datetime | None = None,
+                          lease_seconds: int = 60) -> PriceAlert | None:
+    from datetime import timedelta
+    if lease_seconds <= 0:
+        raise ValueError('lease_seconds must be positive')
+    stamp = _time(now)
+    async with self.db.connect() as db:
+        await db.execute('BEGIN IMMEDIATE')
+        try:
+            cursor = await db.execute('''UPDATE price_alerts SET delivery_status='SENDING',
+                delivery_attempts=delivery_attempts+1,lease_until=? WHERE id=? AND
+                ((delivery_status='PENDING' AND (next_delivery_at IS NULL OR next_delivery_at<=?))
+                OR (delivery_status='SENDING' AND lease_until<=?))''',
+                ((stamp + timedelta(seconds=lease_seconds)).isoformat(), alert_id,
+                 stamp.isoformat(), stamp.isoformat()))
+            row = await (await db.execute('SELECT * FROM price_alerts WHERE id=?', (alert_id,))).fetchone()
+            await db.commit()
+            return _alert(row) if cursor.rowcount == 1 else None
+        except BaseException:
+            await db.rollback()
+            raise
+
+
+async def _mark_delivered(self: Repository, alert_id: int) -> bool:
+    async with self.db.connect() as db:
+        cursor = await db.execute('''UPDATE price_alerts SET delivery_status='SENT',lease_until=NULL,
+            next_delivery_at=NULL WHERE id=? AND delivery_status='SENDING' ''', (alert_id,))
+        await db.commit()
+        return cursor.rowcount == 1
+
+
+async def _mark_delivery_failure(self: Repository, alert_id: int, permanent: bool = False,
+                                 retry_at: datetime | None = None) -> bool:
+    if not permanent and retry_at is None:
+        raise ValueError('retry_at required for temporary failure')
+    status = 'FAILED' if permanent else 'PENDING'
+    stamp = _time(retry_at).isoformat() if retry_at else None
+    async with self.db.connect() as db:
+        cursor = await db.execute('''UPDATE price_alerts SET delivery_status=?,next_delivery_at=?,
+            lease_until=NULL WHERE id=? AND delivery_status='SENDING' ''', (status, stamp, alert_id))
+        await db.commit()
+        return cursor.rowcount == 1
+
+
+Repository.create_alert = _create_alert
+Repository.active_alerts = _active_alerts
+Repository.alert_history = _alert_history
+Repository.cancel_alert = _cancel_alert
+Repository.trigger_alert = _trigger_alert
+Repository.pending_deliveries = _pending_deliveries
+Repository.claim_delivery = _claim_delivery
+Repository.mark_delivered = _mark_delivered
+Repository.mark_delivery_failure = _mark_delivery_failure

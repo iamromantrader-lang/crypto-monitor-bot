@@ -12,6 +12,10 @@ SECTIONS: dict[str, tuple[tuple[str, str], ...]] = {
         ("❓ Помощь", "help"),
     ),
     "navigation": (("◀️ Назад", "back"), ("✖️ Отмена", "cancel"), ("🏠 Главное меню", "menu")),
+    "alerts": (("➕ Создать уведомление", "alert_create"), ("📋 Активные уведомления", "alert_active"),
+               ("📜 История срабатываний", "alert_history"), ("✖️ Отменить уведомление", "alert_cancel")),
+    "alert_currency": (("USD", "alert_usd"), ("RUB", "alert_rub")),
+    "alert_condition": (("Цена выше или равна", "alert_above"), ("Цена ниже или равна", "alert_below")),
     "portfolio": (
         ("➕ Добавить покупку", "buy"), ("➖ Добавить продажу", "sell"),
         ("📜 История операций", "history"), ("📊 Структура портфеля", "allocation"),

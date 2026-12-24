@@ -161,6 +161,24 @@ class MarketService:
             result.append(Price(coin_id, currency, float(row[currency])))
         return tuple(result)
 
+    async def prices_multi(self, ids: Sequence[str], currencies: Sequence[str]) -> dict[tuple[str, str], Price]:
+        """Fetch requested CoinGecko IDs and currencies in one API call."""
+        unique_ids = tuple(dict.fromkeys(ids))
+        unique_currencies = tuple(dict.fromkeys(self._currency(c) for c in currencies))
+        if not unique_ids or not unique_currencies:
+            return {}
+        data = await self._client.simple_price(unique_ids, unique_currencies)
+        result = {}
+        for coin_id in unique_ids:
+            row = data.get(coin_id)
+            if not isinstance(row, dict):
+                continue
+            for currency in unique_currencies:
+                value = _number(row.get(currency))
+                if value is not None:
+                    result[(coin_id, currency)] = Price(coin_id, currency, value)
+        return result
+
     async def top10(self, currency: str = "usd") -> tuple[MarketCoin, ...]:
         rows = await self._client.markets(currency=self._currency(currency), per_page=10, page=1)
         if not rows:

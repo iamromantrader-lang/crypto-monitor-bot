@@ -2,6 +2,7 @@
 
 import asyncio
 import secrets
+from decimal import Decimal, InvalidOperation
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
@@ -15,7 +16,7 @@ from .formatting import fmt_number, fmt_time
 POPULAR = {"bitcoin", "ethereum", "solana", "toncoin"}
 COMMANDS = {"/start": "menu", "/menu": "menu", "/price": "price", "/top": "top",
             "/market": "market", "/coin": "coin", "/portfolio": "portfolio",
-            "/favorites": "favorites", "/settings": "settings", "/help": "help", "/cancel": "cancel"}
+            "/favorites": "favorites", "/alerts": "alerts", "/settings": "settings", "/help": "help", "/cancel": "cancel"}
 
 
 @dataclass(frozen=True)
@@ -32,8 +33,9 @@ class Dialog:
 
 
 class BotController:
-    def __init__(self, market, portfolio, store):
+    def __init__(self, market, portfolio, store, alerts=None):
         self.market, self.portfolio, self.store = market, portfolio, store
+        self.alerts = alerts
         self._states: dict[int, Dialog] = {}
         self._locks: dict[int, asyncio.Lock] = {}
         self._seen: set[tuple[int, str]] = set()
@@ -73,9 +75,42 @@ class BotController:
             self._states.pop(user_id, None)
             return self._reply("Главное меню: Курсы криптовалют, Топ-10, Обзор рынка и другие разделы.", "menu")
         if action == "help":
-            return self._reply("Помощь. Команды: /price, /top, /market, /coin, /portfolio, /favorites, /settings, /help, /cancel. Для монет используйте точный CoinGecko ID.", "menu")
+            return self._reply("Помощь. Команды: /price, /top, /market, /coin, /portfolio, /favorites, /alerts, /settings, /help, /cancel. Для монет используйте точный CoinGecko ID.", "menu")
         if action == "alerts":
-            return self._reply("Ценовые уведомления будут доступны позднее.", "menu")
+            self._states.pop(user_id, None)
+            if self.alerts is None:
+                return self._reply("Ценовые уведомления будут доступны позднее.", "menu")
+            return self._reply("🔔 Ценовые уведомления. Выберите действие.", "alerts")
+        if action == "alert_create":
+            if self.alerts is None:
+                return self._reply("Ценовые уведомления будут доступны позднее.")
+            self._states[user_id] = Dialog("alert_coin")
+            return self._reply("Введите точный CoinGecko ID для уведомления.", "popular")
+        if action == "alert_active":
+            rows = await self.alerts.active(user_id)
+            lines = [f"#{a.id} · {a.coin_id} · {a.condition} {fmt_number(a.target_price)} {a.currency}" for a in rows]
+            return self._reply("Активные уведомления:\n" + ("\n".join(lines) or "Нет активных уведомлений."), "alerts")
+        if action == "alert_history":
+            rows = await self.alerts.history(user_id)
+            lines = [f"#{a.id} · {a.coin_id} · {fmt_number(a.trigger_price)} {a.currency} · {fmt_time(a.triggered_at)}" for a in rows]
+            return self._reply("История срабатываний:\n" + ("\n".join(lines) or "История пуста."), "alerts")
+        if action == "alert_cancel":
+            self._states[user_id] = Dialog("alert_cancel_id")
+            return self._reply("Введите номер уведомления для отмены.", "alerts")
+        if action in ("alert_usd", "alert_rub"):
+            state = self._states.get(user_id)
+            if not state or state.step != "alert_currency":
+                return self._reply("Выбор валюты устарел.", "alerts")
+            state.data["currency"] = action[-3:].upper()
+            state.step = "alert_condition"
+            return self._reply("Выберите условие достижения цены.", "alert_condition")
+        if action in ("alert_above", "alert_below"):
+            state = self._states.get(user_id)
+            if not state or state.step != "alert_condition":
+                return self._reply("Выбор условия устарел.", "alerts")
+            state.data["condition"] = "ABOVE_OR_EQUAL" if action == "alert_above" else "BELOW_OR_EQUAL"
+            state.step = "alert_target"
+            return self._reply("Введите целевую цену в выбранной валюте.")
         if action == "top":
             currency = await self.store.get_currency(user_id)
             rows = await self.market.top10(currency.lower())
@@ -127,6 +162,17 @@ class BotController:
             return self._reply(f"Валюта отображения: {currency}", "settings")
         if action == "confirm":
             state = self._states.get(user_id)
+            if state and state.step == "alert_confirm":
+                if payload.get("token") != state.token:
+                    return self._reply("Подтверждение устарело. Создайте уведомление заново.", "alerts")
+                self._states.pop(user_id, None)
+                data = state.data
+                alert, met = await self.alerts.create(user_id, data["coin_id"], data["target"],
+                                                      data["currency"], data["condition"])
+                message = f"Уведомление #{alert.id} создано."
+                if met:
+                    message += " Условие уже выполнено, уведомление может сработать при ближайшей проверке."
+                return self._reply(message, "alerts")
             if not state or state.step != "trade_confirm" or payload.get("token") != state.token:
                 return self._reply("Подтверждение устарело. Начните операцию заново.")
             self._states.pop(user_id, None)
@@ -150,6 +196,11 @@ class BotController:
                 return self._reply("Введите точный CoinGecko ID. Неоднозначные тикеры не используются.", "popular")
             coin_id = text.lower()
             kind = state.step.removesuffix("_coin")
+            if kind == "alert":
+                await self.market.prices([coin_id], "usd")
+                state.data["coin_id"] = coin_id
+                state.step = "alert_currency"
+                return self._reply("Выберите валюту порога: USD или RUB.", "alert_currency")
             if kind == "price":
                 currency = await self.store.get_currency(user_id)
                 price = (await self.market.prices([coin_id], currency.lower()))[0]
@@ -171,6 +222,29 @@ class BotController:
             state.step = "trade_quantity"
             state.data = {"coin_id": coin_id, "side": kind}
             return self._reply("Введите количество монет.")
+        if state.step == "alert_cancel_id":
+            try:
+                alert_id = int(text)
+                if alert_id <= 0:
+                    raise ValueError
+            except ValueError:
+                return self._reply("Введите положительный номер уведомления.")
+            removed = await self.alerts.cancel(user_id, alert_id)
+            self._states.pop(user_id, None)
+            return self._reply("Уведомление отменено." if removed else "Активное уведомление не найдено.", "alerts")
+        if state.step == "alert_target":
+            try:
+                target = Decimal(text)
+                if not target.is_finite() or target <= 0:
+                    raise ValueError
+            except (InvalidOperation, ValueError):
+                return self._reply("Введите конечную целевую цену больше нуля.")
+            state.data["target"] = target
+            state.step = "alert_confirm"
+            state.token = secrets.token_urlsafe(16)
+            data = state.data
+            operator = "≥" if data["condition"] == "ABOVE_OR_EQUAL" else "≤"
+            return BotReply(f"Проверьте уведомление: {data['coin_id']} {operator} {target} {data['currency']}. Подтвердите или отмените.", keyboard("confirm", token=state.token))
         if state.step in ("trade_quantity", "trade_price", "trade_fee"):
             from crypto_monitor_bot.services.portfolio import _decimal
             try:

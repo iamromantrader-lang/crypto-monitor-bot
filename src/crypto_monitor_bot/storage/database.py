@@ -33,6 +33,27 @@ CREATE TABLE IF NOT EXISTS favorites (
     coin_id TEXT NOT NULL,
     PRIMARY KEY (vk_user_id, coin_id)
 );
+CREATE TABLE IF NOT EXISTS price_alerts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    vk_user_id INTEGER NOT NULL REFERENCES users(vk_user_id) ON DELETE CASCADE,
+    coin_id TEXT NOT NULL,
+    target_price TEXT NOT NULL,
+    currency TEXT NOT NULL CHECK (currency IN ('USD', 'RUB')),
+    condition TEXT NOT NULL CHECK (condition IN ('ABOVE_OR_EQUAL', 'BELOW_OR_EQUAL')),
+    status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'TRIGGERED', 'CANCELLED')),
+    created_at TEXT NOT NULL,
+    triggered_at TEXT,
+    trigger_price TEXT,
+    delivery_status TEXT NOT NULL DEFAULT 'NONE'
+        CHECK (delivery_status IN ('NONE', 'PENDING', 'SENDING', 'SENT', 'FAILED')),
+    delivery_attempts INTEGER NOT NULL DEFAULT 0,
+    next_delivery_at TEXT,
+    lease_until TEXT,
+    random_id INTEGER UNIQUE
+);
+CREATE INDEX IF NOT EXISTS idx_alerts_active ON price_alerts(status, coin_id, currency);
+CREATE INDEX IF NOT EXISTS idx_alerts_user ON price_alerts(vk_user_id, status, id);
+CREATE INDEX IF NOT EXISTS idx_alerts_delivery ON price_alerts(delivery_status, next_delivery_at, lease_until);
 """
 
 
