@@ -186,7 +186,7 @@ class MarketService:
         if self.cache is None:
             return await loader(), None
         try:
-            record = await self.cache.get_or_load(key, ttl, loader, allow_stale=False)
+            record = await self.cache.get_or_load(key, ttl, loader)
         except Exception as error:
             if not allow_stale or not self._transient(error):
                 raise
