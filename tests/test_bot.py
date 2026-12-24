@@ -9,6 +9,7 @@ import pytest
 from crypto_monitor_bot.bot.controller import BotController
 from crypto_monitor_bot.services.market import Price, MarketCoin, GlobalOverview, CoinAnalysis, HistoryPoint, PriceChange
 from crypto_monitor_bot.services.portfolio import PortfolioService
+from crypto_monitor_bot.services.alerts import AlertService
 from crypto_monitor_bot.storage.database import Database
 from crypto_monitor_bot.storage.repositories import Repository
 from crypto_monitor_bot.clients.coingecko import CoinGeckoRateLimitError
@@ -143,3 +144,59 @@ async def test_favorites_settings_and_api_error(app):
     reply = await bot.handle(1, "/top")
     assert "лимит" in reply.text.lower() or "позже" in reply.text.lower()
     assert "CoinGecko HTTP" not in reply.text
+
+
+@pytest.mark.asyncio
+async def test_market_messages_use_consistent_money_and_percent(app):
+    bot, _, _ = app
+    top = await bot.handle(1, "/top")
+    assert "Цена: 100 USD · 24 ч: 2 %" in top.text
+    assert "Капитализация: 1 000 USD" in top.text
+    assert "\n\n1. Bitcoin" in top.text
+    overview = await bot.handle(1, "/market")
+    assert "Капитализация: 1 000 USD" in overview.text
+    assert "BTC: 55 % · ETH: 15 %" in overview.text
+    await bot.handle(1, "/coin")
+    await bot.handle(1, "bitcoin")
+    analysis = await bot.handle(1, payload={"action": "days_30"})
+    assert "Цена: 100 USD" in analysis.text
+    assert "7 дн.: 3 % (расчёт по истории)" in analysis.text
+
+
+@pytest.mark.asyncio
+async def test_portfolio_views_and_history_labels(app):
+    bot, market, _ = app
+    await bot.portfolio.buy(1, "bitcoin", Decimal("2"), Decimal("1234.5"), Decimal("1.25"))
+    await bot.portfolio.sell(1, "bitcoin", Decimal("1"), Decimal("1500.25"), Decimal("0.5"))
+    calls = len(market.calls)
+    history = (await bot.handle(1, payload={"action": "history"})).text
+    assert len(market.calls) == calls
+    assert "Покупка" in history and "Продажа" in history
+    assert "buy" not in history and "sell" not in history
+    assert "1 234,5 USD" in history and "1,25 USD" in history
+    allocation = (await bot.handle(1, payload={"action": "allocation"})).text
+    pnl = (await bot.handle(1, payload={"action": "pnl"})).text
+    assert "Структура портфеля" in allocation and "Доля:" in allocation
+    assert "Реализовано:" not in allocation
+    assert "Прибыль и убыток" in pnl and "Реализовано:" in pnl
+    assert "Доля:" not in pnl
+
+
+@pytest.mark.asyncio
+async def test_trade_and_alert_previews_use_russian_labels(app):
+    bot, market, store = app
+    for action, label in (("buy", "Покупка"), ("sell", "Продажа")):
+        await bot.handle(1, payload={"action": action})
+        await bot.handle(1, "bitcoin")
+        await bot.handle(1, "2")
+        await bot.handle(1, "1234.5")
+        preview = await bot.handle(1, "1.25")
+        assert label in preview.text and "1 234,5 USD" in preview.text
+        assert action not in preview.text
+    bot.alerts = AlertService(store, market)
+    await store.create_alert(1, "bitcoin", Decimal("1234.5"), "USD", "ABOVE_OR_EQUAL")
+    await store.create_alert(1, "bitcoin", Decimal("50"), "USD", "BELOW_OR_EQUAL")
+    active = (await bot.handle(1, payload={"action": "alert_active"})).text
+    assert "выше или равна 1 234,5 USD" in active
+    assert "ниже или равна 50 USD" in active
+    assert "ABOVE_OR_EQUAL" not in active and "BELOW_OR_EQUAL" not in active

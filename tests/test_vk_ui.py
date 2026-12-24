@@ -16,7 +16,15 @@ def test_keyboards_and_formatting():
         assert all('action' in button['action']['payload'] for row in data['buttons'] for button in row)
     assert fmt_number(Decimal('0.000000000123')) != '0'
     assert fmt_number(None) == 'недоступно'
+    assert fmt_number(Decimal('12345.5'), currency='usd') == '12 345,5 USD'
+    assert fmt_number(Decimal('12.5'), percent=True) == '12,5 %'
     assert max(map(len, split_message('x' * 9000))) <= 4096
+
+    labels = [button['action']['label'] for section in ('menu', 'portfolio', 'favorites', 'alert_condition', 'popular')
+              for row in json.loads(keyboard(section))['buttons'] for button in row]
+    assert all(len(label) <= 40 for label in labels)
+    assert 'Ввести ID монеты' in labels
+    assert 'Цена ≥ порога' in labels and 'Цена ≤ порога' in labels
 
 
 def test_missing_vk_token(monkeypatch):

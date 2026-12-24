@@ -125,9 +125,10 @@ async def test_alert_conditions_batch_and_one_shot(store):
     assert len(sender.sent) == 2
     await service.check_once()
     assert len(sender.sent) == 2
-    market.values[("ethereum", "rub")] = 140.0
+    market.values[("ethereum", "rub")] = 140.5
     await service.check_once()
     assert len(sender.sent) == 3
+    assert "140,5 RUB ≤ 150 RUB" in sender.sent[-1][1]
 
 
 @pytest.mark.asyncio

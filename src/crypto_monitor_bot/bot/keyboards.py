@@ -15,20 +15,20 @@ SECTIONS: dict[str, tuple[tuple[str, str], ...]] = {
     "alerts": (("➕ Создать уведомление", "alert_create"), ("📋 Активные уведомления", "alert_active"),
                ("📜 История срабатываний", "alert_history"), ("✖️ Отменить уведомление", "alert_cancel")),
     "alert_currency": (("USD", "alert_usd"), ("RUB", "alert_rub")),
-    "alert_condition": (("Цена выше или равна", "alert_above"), ("Цена ниже или равна", "alert_below")),
+    "alert_condition": (("Цена ≥ порога", "alert_above"), ("Цена ≤ порога", "alert_below")),
     "portfolio": (
         ("➕ Добавить покупку", "buy"), ("➖ Добавить продажу", "sell"),
         ("📜 История операций", "history"), ("📊 Структура портфеля", "allocation"),
         ("💵 Прибыль и убыток", "pnl"),
     ),
-    "favorites": (("⭐ Добавить монету", "favorite_add"), ("Удалить монету", "favorite_remove"),
+    "favorites": (("⭐ Добавить монету", "favorite_add"), ("🗑 Удалить монету", "favorite_remove"),
                   ("📋 Список", "favorite_list")),
     "settings": (("USD", "currency_usd"), ("RUB", "currency_rub")),
     "periods": (("1 день", "days_1"), ("7 дней", "days_7"), ("30 дней", "days_30"),
                 ("90 дней", "days_90")),
     "confirm": (("✅ Подтвердить", "confirm"), ("✖️ Отмена", "cancel")),
     "popular": (("Bitcoin", "coin_bitcoin"), ("Ethereum", "coin_ethereum"),
-                ("Solana", "coin_solana"), ("Ввести ID", "coin_manual")),
+                ("Solana", "coin_solana"), ("Ввести ID монеты", "coin_manual")),
 }
 
 

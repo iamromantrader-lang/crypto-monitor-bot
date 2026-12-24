@@ -6,6 +6,7 @@ from datetime import datetime, timezone, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Protocol
 
+from crypto_monitor_bot.bot.formatting import fmt_number
 from crypto_monitor_bot.clients.coingecko import CoinGeckoError, CoinGeckoRateLimitError
 
 
@@ -121,8 +122,8 @@ class AlertService:
             if claimed is None:
                 continue
             relation = "≥" if claimed.condition == "ABOVE_OR_EQUAL" else "≤"
-            text = (f"🔔 {claimed.coin_id}: {claimed.trigger_price} {claimed.currency} "
-                    f"{relation} {claimed.target_price} {claimed.currency}. "
+            text = (f"🔔 {claimed.coin_id}: {fmt_number(claimed.trigger_price, currency=claimed.currency)} "
+                    f"{relation} {fmt_number(claimed.target_price, currency=claimed.currency)}. "
                     f"Проверено: {claimed.triggered_at:%d.%m.%Y %H:%M} UTC. Источник: CoinGecko.")
             try:
                 await self.sender.send(claimed.user_id, text, claimed.random_id)

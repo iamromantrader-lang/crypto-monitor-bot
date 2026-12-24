@@ -13,9 +13,11 @@ from crypto_monitor_bot.clients.coingecko import CoinGeckoError, CoinGeckoRateLi
 from crypto_monitor_bot.services.market import MarketDataError, UnknownCoinError, MarketService
 from crypto_monitor_bot.storage.repositories import InsufficientBalanceError
 from .keyboards import keyboard
-from .formatting import fmt_number, fmt_time
+from .formatting import fmt_number, fmt_time, fmt_change
 
 POPULAR = {"bitcoin", "ethereum", "solana", "toncoin"}
+SIDE_LABELS = {"buy": "Покупка", "sell": "Продажа"}
+CONDITION_LABELS = {"ABOVE_OR_EQUAL": "выше или равна", "BELOW_OR_EQUAL": "ниже или равна"}
 MAX_INPUT_LENGTH = 256
 MAX_NUMBER_LENGTH = 80
 USER_REQUEST_LIMIT = 30
@@ -130,11 +132,11 @@ class BotController:
             return self._reply("Введите точный CoinGecko ID для уведомления.", "popular")
         if action == "alert_active":
             rows = await self.alerts.active(user_id)
-            lines = [f"#{a.id} · {a.coin_id} · {a.condition} {fmt_number(a.target_price)} {a.currency}" for a in rows]
+            lines = [f"#{a.id} · {a.coin_id} · цена {CONDITION_LABELS[a.condition]} {fmt_number(a.target_price, currency=a.currency)}" for a in rows]
             return self._reply("Активные уведомления:\n" + ("\n".join(lines) or "Нет активных уведомлений."), "alerts")
         if action == "alert_history":
             rows = await self.alerts.history(user_id)
-            lines = [f"#{a.id} · {a.coin_id} · {fmt_number(a.trigger_price)} {a.currency} · {fmt_time(a.triggered_at)}" for a in rows]
+            lines = [f"#{a.id} · {a.coin_id} · {fmt_number(a.trigger_price, currency=a.currency)} · {fmt_time(a.triggered_at)}" for a in rows]
             return self._reply("История срабатываний:\n" + ("\n".join(lines) or "История пуста."), "alerts")
         if action == "alert_cancel":
             self._states[user_id] = Dialog("alert_cancel_id")
@@ -156,12 +158,15 @@ class BotController:
         if action == "top":
             currency = await self.store.get_currency(user_id)
             rows = await self._market_call("top10", currency.lower())
-            lines = ["🏆 Топ-10 монет"] + [f"{r.rank or '—'}. {r.name} ({r.symbol.upper()}) · {fmt_number(r.price)} {currency} · кап. {fmt_number(r.market_cap)} · объём 24ч {fmt_number(r.volume_24h)} · 24ч {fmt_number(r.change_24h)}%" for r in rows]
-            return self._reply("\n".join(lines) + "\nИсточник: CoinGecko." + (self._freshness(rows[0]) if rows else ""))
+            lines = [f"{r.rank or '?'}. {r.name} ({r.symbol.upper()})\n"
+                     f"Цена: {fmt_number(r.price, currency=currency)} · 24 ч: {fmt_change(r.change_24h)}\n"
+                     f"Капитализация: {fmt_number(r.market_cap, currency=currency)}\n"
+                     f"Объём 24 ч: {fmt_number(r.volume_24h, currency=currency)}" for r in rows]
+            return self._reply("🏆 Топ-10 монет\n\n" + "\n\n".join(lines) + "\n\nИсточник: CoinGecko." + (self._freshness(rows[0]) if rows else ""))
         if action == "market":
             currency = await self.store.get_currency(user_id)
             g = await self._market_call("global_overview", currency.lower())
-            return self._reply(f"🌐 Рынок · {currency}\nКапитализация: {fmt_number(g.total_market_cap)}\nОбъём 24ч: {fmt_number(g.total_volume_24h)}\nBTC: {fmt_number(g.btc_dominance)}% · ETH: {fmt_number(g.eth_dominance)}%\nАктивных монет: {fmt_number(g.active_cryptocurrencies)}\nИзменение капитализации 24ч (USD): {fmt_number(g.market_cap_change_24h)}%\nИсточник: CoinGecko." + self._freshness(g))
+            return self._reply(f"🌐 Рынок · {currency}\nКапитализация: {fmt_number(g.total_market_cap, currency=currency)}\nОбъём 24 ч: {fmt_number(g.total_volume_24h, currency=currency)}\nBTC: {fmt_change(g.btc_dominance)} · ETH: {fmt_change(g.eth_dominance)}\nАктивных монет: {fmt_number(g.active_cryptocurrencies)}\nИзменение капитализации за 24 ч: {fmt_change(g.market_cap_change_24h)}\nИсточник: CoinGecko." + self._freshness(g))
         if action in ("coin_bitcoin", "coin_ethereum", "coin_solana"):
             return await self._handle_input(user_id, action.removeprefix("coin_"))
         if action == "coin_manual":
@@ -180,13 +185,26 @@ class BotController:
             self._states.pop(user_id, None)
             return self._reply("💼 Виртуальный портфель. Учёт сделок ведётся в USD.", "portfolio")
         if action in ("history", "allocation", "pnl"):
-            report = await self.portfolio.overview(user_id)
             if action == "history":
                 transactions = await self.portfolio.history(user_id)
-                lines = [f"{fmt_time(t.occurred_at)} · {t.side} {t.quantity} {t.coin_id} × {t.price} USD · комиссия {t.fee} USD" for t in transactions]
-                return self._reply("\n".join(lines) or "История пуста.", "portfolio")
-            lines = [f"{p.coin_id}: {p.quantity} · стоимость {fmt_number(p.market_value)} USD · доля {fmt_number(p.allocation_percent)}% · реализовано {p.realized_pnl_usd} USD · нереализовано {fmt_number(p.unrealized_pnl_usd)} USD" for p in report.positions]
-            return self._reply(("\n".join(lines) or "Портфель пуст.") + ("\nОценка неполная." if not report.valuation_complete else "") + (f"\n⚠️ Оценка по устаревшим ценам, возраст около {int(report.valuation_age_seconds / 60)} мин." if report.valuation_stale else ""), "portfolio")
+                lines = [f"{fmt_time(t.occurred_at)} · {SIDE_LABELS[t.side]} · {t.coin_id}\n"
+                         f"Количество: {fmt_number(t.quantity)} · Цена: {fmt_number(t.price, currency='USD')}\n"
+                         f"Комиссия: {fmt_number(t.fee, currency='USD')}" for t in transactions]
+                return self._reply("📜 История операций\n\n" + ("\n\n".join(lines) or "История пуста."), "portfolio")
+            report = await self.portfolio.overview(user_id)
+            note = ("\nОценка неполная." if not report.valuation_complete else "") + (
+                f"\n⚠️ Оценка по устаревшим ценам, возраст около {int(report.valuation_age_seconds / 60)} мин."
+                if report.valuation_stale else "")
+            if action == "allocation":
+                lines = [f"{p.coin_id} · {fmt_number(p.quantity)} монет\n"
+                         f"Стоимость: {fmt_number(p.market_value, currency='USD')} · Доля: {fmt_change(p.allocation_percent)}"
+                         for p in report.positions if p.quantity > 0]
+                return self._reply("📊 Структура портфеля\n\n" + ("\n\n".join(lines) or "Нет открытых позиций.") + note, "portfolio")
+            lines = [f"{p.coin_id}\nРеализовано: {fmt_number(p.realized_pnl_usd, currency='USD')}\n"
+                     f"Нереализовано: {fmt_number(p.unrealized_pnl_usd, currency='USD')} · Доходность: {fmt_change(p.unrealized_return_percent)}"
+                     for p in report.positions]
+            return self._reply("💵 Прибыль и убыток\n\n" + ("\n\n".join(lines) or "Портфель пуст.") +
+                               f"\n\nВсего реализовано: {fmt_number(report.realized_pnl_usd, currency='USD')}" + note, "portfolio")
         if action in ("favorites", "favorite_list"):
             ids = await self.store.favorites(user_id)
             if not ids:
@@ -197,7 +215,7 @@ class BotController:
                 prices = {p.coin_id: p for p in quotes}
             except MarketDataError:
                 prices = {}
-            return self._reply("⭐ Избранное\n" + "\n".join(f"{coin_id}: {fmt_number(prices[coin_id].value) if coin_id in prices else 'недоступно'} {currency}" for coin_id in ids) + "\nИсточник: CoinGecko." + ("\n⚠️ Часть цен устарела. " + "; ".join(f"{p.coin_id}: {fmt_time(p.fetched_at)}, возраст {int(p.age_seconds / 60)} мин." for p in prices.values() if getattr(p, "stale", False)) if any(getattr(p, "stale", False) for p in prices.values()) else ""), "favorites")
+            return self._reply("⭐ Избранное\n" + "\n".join(f"{coin_id}: {fmt_number(prices[coin_id].value, currency=currency) if coin_id in prices else 'недоступно'}" for coin_id in ids) + "\nИсточник: CoinGecko." + ("\n⚠️ Часть цен устарела. " + "; ".join(f"{p.coin_id}: {fmt_time(p.fetched_at)}, возраст {int(p.age_seconds / 60)} мин." for p in prices.values() if getattr(p, "stale", False)) if any(getattr(p, "stale", False) for p in prices.values()) else ""), "favorites")
         if action == "settings":
             return self._reply(f"Валюта отображения: {await self.store.get_currency(user_id)}", "settings")
         if action in ("currency_usd", "currency_rub"):
@@ -248,7 +266,7 @@ class BotController:
                 currency = await self.store.get_currency(user_id)
                 price = (await self._market_call("prices", [coin_id], currency.lower()))[0]
                 self._states.pop(user_id, None)
-                return self._reply(f"{coin_id}: {fmt_number(price.value)} {currency}\nИсточник: CoinGecko.{self._freshness(price)}")
+                return self._reply(f"{coin_id}: {fmt_number(price.value, currency=currency)}\nИсточник: CoinGecko.{self._freshness(price)}")
             if kind == "coin":
                 state.step = "coin_period"
                 state.data["coin_id"] = coin_id
@@ -289,7 +307,7 @@ class BotController:
             state.token = secrets.token_urlsafe(16)
             data = state.data
             operator = "≥" if data["condition"] == "ABOVE_OR_EQUAL" else "≤"
-            return BotReply(f"Проверьте уведомление: {data['coin_id']} {operator} {target} {data['currency']}. Подтвердите или отмените.", keyboard("confirm", token=state.token))
+            return BotReply(f"Проверьте уведомление: {data['coin_id']} {operator} {fmt_number(target, currency=data['currency'])}. Подтвердите или отмените.", keyboard("confirm", token=state.token))
         if state.step in ("trade_quantity", "trade_price", "trade_fee"):
             if len(text) > MAX_NUMBER_LENGTH:
                 return self._reply("Число слишком длинное.")
@@ -309,11 +327,11 @@ class BotController:
             state.step = "trade_confirm"
             state.token = secrets.token_urlsafe(16)
             data = state.data
-            return BotReply(f"Проверьте операцию: {data['side']} {data['quantity']} {data['coin_id']} × {data['price']} USD, комиссия {data['fee']} USD. Подтвердите или отмените.", keyboard("confirm", token=state.token))
+            return BotReply(f"Проверьте операцию: {SIDE_LABELS[data['side']]} · {fmt_number(data['quantity'])} {data['coin_id']} × {fmt_number(data['price'], currency='USD')} · комиссия {fmt_number(data['fee'], currency='USD')}. Подтвердите или отмените.", keyboard("confirm", token=state.token))
         return self._reply("Используйте кнопки выбора периода или вернитесь в меню.")
 
     async def _analysis(self, user_id: int, coin_id: str, days: int) -> BotReply:
         currency = await self.store.get_currency(user_id)
         data = await self._market_call("coin_analysis", coin_id, currency.lower(), days)
         self._states.pop(user_id, None)
-        return self._reply(f"📈 {data.coin.name} ({data.coin.symbol.upper()}) · {currency}\nЦена: {fmt_number(data.price)}\nКапитализация: {fmt_number(data.market_cap)}\nОбъём 24ч: {fmt_number(data.volume_24h)}\nМакс/мин 24ч: {fmt_number(data.high_24h)} / {fmt_number(data.low_24h)}\nИзменение 24ч: {fmt_number(data.change_24h)}%\n7д: {fmt_number(data.change_7d.value if data.change_7d else None)}% (расчётное)\n30д: {fmt_number(data.change_30d.value if data.change_30d else None)}% (расчётное)\nИстория: {days} дн., {len(data.history)} точек\nОбновлено: {fmt_time(data.last_updated)}\nИсточник: CoinGecko.{self._freshness(data)}")
+        return self._reply(f"📈 {data.coin.name} ({data.coin.symbol.upper()}) · {currency}\nЦена: {fmt_number(data.price, currency=currency)}\nКапитализация: {fmt_number(data.market_cap, currency=currency)}\nОбъём 24 ч: {fmt_number(data.volume_24h, currency=currency)}\nМакс/мин 24 ч: {fmt_number(data.high_24h, currency=currency)} / {fmt_number(data.low_24h, currency=currency)}\nИзменение 24 ч: {fmt_change(data.change_24h)}\n7 дн.: {fmt_change(data.change_7d.value if data.change_7d else None, calculated=bool(data.change_7d and data.change_7d.calculated))}\n30 дн.: {fmt_change(data.change_30d.value if data.change_30d else None, calculated=bool(data.change_30d and data.change_30d.calculated))}\nИстория: {days} дн., {len(data.history)} точек\nОбновлено: {fmt_time(data.last_updated)}\nИсточник: CoinGecko.{self._freshness(data)}")
