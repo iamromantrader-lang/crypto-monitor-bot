@@ -202,3 +202,33 @@ async def test_combined_currency_fetch(store):
     await service.check_once()
     assert market.combined == [(('bitcoin', 'ethereum'), ('usd', 'rub'))]
     assert len(await service.history(1)) == 2
+
+@pytest.mark.asyncio
+async def test_pending_delivery_survives_api_rate_limit(store):
+    market = FakeMarket({("bitcoin", "usd"): 101.0})
+    sender = FakeSender()
+    service = AlertService(store, market, sender)
+    first, _ = await service.create(1, "bitcoin", 100, "USD", "ABOVE_OR_EQUAL")
+    await service.check_once()
+    second, _ = await service.create(1, "bitcoin", 100, "USD", "ABOVE_OR_EQUAL")
+    await store.trigger_alert(second.id, Decimal("101"))
+    await service.create(1, "bitcoin", 100, "USD", "ABOVE_OR_EQUAL")
+    market.error = CoinGeckoRateLimitError(60)
+    with pytest.raises(CoinGeckoRateLimitError):
+        await service.check_once()
+    assert len(sender.sent) == 2
+    assert (await store.alert_history(1))[0].delivery_status == 'SENT'
+
+
+@pytest.mark.asyncio
+async def test_expired_delivery_lease_has_attempt_cap(store):
+    alert = await store.create_alert(1, "bitcoin", Decimal("100"), "USD", "ABOVE_OR_EQUAL")
+    now = datetime.now(timezone.utc)
+    await store.trigger_alert(alert.id, Decimal("101"), now)
+    for seconds in (1, 3, 5):
+        claimed = await store.claim_delivery(alert.id, now + timedelta(seconds=seconds), lease_seconds=1)
+        assert claimed is not None
+        assert claimed.random_id == alert.id
+    assert await store.pending_deliveries(now + timedelta(seconds=7)) == ()
+    assert await store.claim_delivery(alert.id, now + timedelta(seconds=7), lease_seconds=1) is None
+    assert (await store.alert_history(1))[0].delivery_status == 'FAILED'

@@ -18,6 +18,7 @@ class Settings:
     api_max_parallel: int = 4
     cache_max_entries: int = 2048
     cache_stale_max_seconds: int = 3600
+    api_monthly_budget: int = 8000
 
     @classmethod
     def from_env(cls, *, require_vk_token: bool = False) -> "Settings":
@@ -38,6 +39,7 @@ class Settings:
             ("API_REQUESTS_PER_MINUTE", "20"), ("API_DAILY_BUDGET", "500"),
             ("API_MAX_PARALLEL", "4"), ("CACHE_MAX_ENTRIES", "2048"),
             ("CACHE_STALE_MAX_SECONDS", "3600"),
+            ("API_MONTHLY_BUDGET", "8000"),
         )]
         if any(value <= 0 for value in limits):
             raise ValueError("API and cache limits must be positive")

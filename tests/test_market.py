@@ -151,3 +151,7 @@ async def test_api_error_propagates():
     fake.error = CoinGeckoHTTPError(503)
     with pytest.raises(CoinGeckoHTTPError):
         await MarketService(fake).global_overview("usd")
+
+def test_extreme_api_number_is_unavailable():
+    from crypto_monitor_bot.services.market import _number
+    assert _number(10 ** 400) is None

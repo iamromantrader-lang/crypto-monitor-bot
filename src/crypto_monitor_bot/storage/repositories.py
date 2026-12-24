@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from decimal import Decimal
+from decimal import Decimal, localcontext
 from typing import Literal
 
 from .database import Database
@@ -41,7 +41,10 @@ def _coin_id(coin_id: str) -> str:
 
 
 def _decimal(value: Decimal, *, positive: bool) -> Decimal:
-    if not isinstance(value, Decimal) or not value.is_finite() or (value <= 0 if positive else value < 0):
+    if (not isinstance(value, Decimal) or not value.is_finite()
+            or len(value.as_tuple().digits) > 38
+            or (value != 0 and not -24 <= value.adjusted() <= 24)
+            or (value <= 0 if positive else value < 0)):
         raise ValueError('Invalid decimal amount')
     return value
 
@@ -88,8 +91,9 @@ class Repository:
                 rows = await cursor.fetchall()
                 if rows and stamp < datetime.fromisoformat(rows[-1]['occurred_at']):
                     raise ChronologyError('Transaction precedes existing history')
-                balance = sum((Decimal(row['quantity']) * (1 if row['side'] == 'buy' else -1)
-                               for row in rows), Decimal(0))
+                with localcontext(prec=128):
+                    balance = sum((Decimal(row['quantity']) * (1 if row['side'] == 'buy' else -1)
+                                   for row in rows), Decimal(0))
                 if side == 'sell' and quantity > balance:
                     raise InsufficientBalanceError('Sale exceeds available balance')
                 cursor = await db.execute('''
@@ -293,9 +297,12 @@ async def _trigger_alert(self: Repository, alert_id: int, trigger_price: Decimal
 async def _pending_deliveries(self: Repository, now: datetime | None = None) -> tuple[PriceAlert, ...]:
     stamp = _time(now).isoformat()
     async with self.db.connect() as db:
+        await db.execute("""UPDATE price_alerts SET delivery_status='FAILED',lease_until=NULL
+            WHERE delivery_status='SENDING' AND lease_until<=? AND delivery_attempts>=3""", (stamp,))
+        await db.commit()
         rows = await (await db.execute('''SELECT * FROM price_alerts WHERE
-            (delivery_status='PENDING' AND (next_delivery_at IS NULL OR next_delivery_at<=?))
-            OR (delivery_status='SENDING' AND lease_until<=?) ORDER BY id''', (stamp, stamp))).fetchall()
+            ((delivery_status='PENDING' AND (next_delivery_at IS NULL OR next_delivery_at<=?))
+            OR (delivery_status='SENDING' AND lease_until<=?)) AND delivery_attempts<3 ORDER BY id''', (stamp, stamp))).fetchall()
         return tuple(_alert(row) for row in rows)
 
 
@@ -308,10 +315,13 @@ async def _claim_delivery(self: Repository, alert_id: int, now: datetime | None 
     async with self.db.connect() as db:
         await db.execute('BEGIN IMMEDIATE')
         try:
+            await db.execute('''UPDATE price_alerts SET delivery_status='FAILED',lease_until=NULL
+                WHERE id=? AND delivery_status='SENDING' AND lease_until<=? AND delivery_attempts>=3''',
+                (alert_id, stamp.isoformat()))
             cursor = await db.execute('''UPDATE price_alerts SET delivery_status='SENDING',
                 delivery_attempts=delivery_attempts+1,lease_until=? WHERE id=? AND
                 ((delivery_status='PENDING' AND (next_delivery_at IS NULL OR next_delivery_at<=?))
-                OR (delivery_status='SENDING' AND lease_until<=?))''',
+                OR (delivery_status='SENDING' AND lease_until<=?)) AND delivery_attempts<3''',
                 ((stamp + timedelta(seconds=lease_seconds)).isoformat(), alert_id,
                  stamp.isoformat(), stamp.isoformat()))
             row = await (await db.execute('SELECT * FROM price_alerts WHERE id=?', (alert_id,))).fetchone()

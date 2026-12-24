@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, localcontext
 from typing import Protocol
 
 from crypto_monitor_bot.services.market import MarketService, UnknownCoinError
@@ -15,7 +15,9 @@ def _decimal(value: object, *, positive: bool) -> Decimal:
         number = Decimal(str(value))
     except (InvalidOperation, ValueError):
         raise ValueError("Invalid decimal") from None
-    if not number.is_finite() or (number <= 0 if positive else number < 0):
+    if (not number.is_finite() or len(number.as_tuple().digits) > 38
+            or (number != 0 and not -24 <= number.adjusted() <= 24)
+            or (number <= 0 if positive else number < 0)):
         raise ValueError("Invalid decimal")
     return number
 
@@ -76,6 +78,10 @@ class PortfolioService:
         return await self.store.transactions(user_id, coin_id)
 
     async def overview(self, user_id: int) -> Portfolio:
+        with localcontext(prec=128):
+            return await self._overview_exact(user_id)
+
+    async def _overview_exact(self, user_id: int) -> Portfolio:
         transactions = await self.store.transactions(user_id)
         state: dict[str, tuple[Decimal, Decimal, Decimal]] = {}
         for tx in transactions:
@@ -94,15 +100,22 @@ class PortfolioService:
         stale = False
         stale_age = 0.0
         if active:
-            try:
-                from crypto_monitor_bot.services.market import MarketService
-                quotes = (await self.market.prices(active, "usd", allow_stale=True) if isinstance(self.market, MarketService)
-                          else await self.market.prices(active, "usd"))
-                stale = any(getattr(p, "stale", False) for p in quotes)
-                stale_age = max((getattr(p, "age_seconds", 0) for p in quotes), default=0)
-                prices = {p.coin_id: _decimal(p.value, positive=True) for p in quotes}
-            except UnknownCoinError:
-                prices = {}
+            from crypto_monitor_bot.services.market import MarketService
+            if isinstance(self.market, MarketService):
+                quotes = tuple((await self.market.prices_multi(active, ("usd",), allow_stale=True)).values())
+            else:
+                try:
+                    quotes = await self.market.prices(active, "usd")
+                except UnknownCoinError:
+                    quotes = []
+                    for coin_id in active:
+                        try:
+                            quotes.extend(await self.market.prices([coin_id], "usd"))
+                        except UnknownCoinError:
+                            continue
+            stale = any(getattr(p, "stale", False) for p in quotes)
+            stale_age = max((getattr(p, "age_seconds", 0) for p in quotes), default=0)
+            prices = {p.coin_id: _decimal(p.value, positive=True) for p in quotes}
         values = {coin_id: state[coin_id][0] * prices[coin_id] for coin_id in active if coin_id in prices}
         complete = len(values) == len(active)
         total = sum(values.values(), Decimal(0)) if complete else None

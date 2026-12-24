@@ -67,46 +67,51 @@ class AlertService:
         if self._cycle_lock.locked():
             return
         async with self._cycle_lock:
-            active = await self.repository.active_alerts()
-            if active:
-                unique_ids = list(dict.fromkeys(alert.coin_id for alert in active))
-                currencies = list(dict.fromkeys(alert.currency.lower() for alert in active))
-                for start in range(0, len(unique_ids), 100):
-                    batch = unique_ids[start:start + 100]
-                    try:
-                        if hasattr(self.market, "prices_multi"):
-                            fetched = await self.market.prices_multi(batch, currencies)
-                            prices = {(coin_id, currency): _price(item.value)
-                                      for (coin_id, currency), item in fetched.items() if item is not None and not getattr(item, "stale", False)}
-                        else:
-                            prices = {}
-                            for currency in currencies:
-                                currency_ids = list(dict.fromkeys(alert.coin_id for alert in active if alert.currency.lower() == currency and alert.coin_id in batch))
-                                if not currency_ids:
-                                    continue
-                                result = await self.market.prices(currency_ids, currency)
-                                for item in result:
-                                    if getattr(item, "stale", False):
+            try:
+                await self._check_active()
+            finally:
+                if self.sender:
+                    await self.deliver_pending()
+
+    async def _check_active(self) -> None:
+                active = await self.repository.active_alerts()
+                if active:
+                    unique_ids = list(dict.fromkeys(alert.coin_id for alert in active))
+                    currencies = list(dict.fromkeys(alert.currency.lower() for alert in active))
+                    for start in range(0, len(unique_ids), 100):
+                        batch = unique_ids[start:start + 100]
+                        try:
+                            if hasattr(self.market, "prices_multi"):
+                                fetched = await self.market.prices_multi(batch, currencies)
+                                prices = {(coin_id, currency): _price(item.value)
+                                          for (coin_id, currency), item in fetched.items() if item is not None and not getattr(item, "stale", False)}
+                            else:
+                                prices = {}
+                                for currency in currencies:
+                                    currency_ids = list(dict.fromkeys(alert.coin_id for alert in active if alert.currency.lower() == currency and alert.coin_id in batch))
+                                    if not currency_ids:
                                         continue
-                                    try:
-                                        prices[(item.coin_id, currency)] = _price(item.value)
-                                    except ValueError:
-                                        continue
-                    except CoinGeckoRateLimitError:
-                        raise
-                    except (CoinGeckoError, ValueError):
-                        continue
-                    for alert in active:
-                        actual = prices.get((alert.coin_id, alert.currency.lower()))
-                        if alert.coin_id not in batch or actual is None:
+                                    result = await self.market.prices(currency_ids, currency)
+                                    for item in result:
+                                        if getattr(item, "stale", False):
+                                            continue
+                                        try:
+                                            prices[(item.coin_id, currency)] = _price(item.value)
+                                        except ValueError:
+                                            continue
+                        except CoinGeckoRateLimitError:
+                            raise
+                        except (CoinGeckoError, ValueError):
                             continue
-                        met = actual >= alert.target_price if alert.condition == "ABOVE_OR_EQUAL" else actual <= alert.target_price
-                        if met:
-                            triggered = await self.repository.trigger_alert(alert.id, actual, datetime.now(timezone.utc))
-                            if triggered:
-                                logger.info("price_alert_triggered")
-            if self.sender:
-                await self.deliver_pending()
+                        for alert in active:
+                            actual = prices.get((alert.coin_id, alert.currency.lower()))
+                            if alert.coin_id not in batch or actual is None:
+                                continue
+                            met = actual >= alert.target_price if alert.condition == "ABOVE_OR_EQUAL" else actual <= alert.target_price
+                            if met:
+                                triggered = await self.repository.trigger_alert(alert.id, actual, datetime.now(timezone.utc))
+                                if triggered:
+                                    logger.info("price_alert_triggered")
 
     async def deliver_pending(self) -> None:
         if self.sender is None:

@@ -71,7 +71,8 @@ async def run() -> None:
     await database.initialize()
     repository = Repository(database)
     governor = RequestGovernor(settings.database_path, requests_per_minute=settings.api_requests_per_minute,
-                               daily_budget=settings.api_daily_budget, max_parallel=settings.api_max_parallel)
+                               daily_budget=settings.api_daily_budget, monthly_budget=settings.api_monthly_budget,
+                               max_parallel=settings.api_max_parallel)
     await governor.initialize()
     cache = MarketCache(max_size=settings.cache_max_entries, stale_max_age=settings.cache_stale_max_seconds)
     async with CoinGeckoClient(settings.coingecko_api_key, timeout=settings.coingecko_timeout_seconds,

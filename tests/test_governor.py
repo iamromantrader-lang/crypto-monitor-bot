@@ -65,3 +65,32 @@ async def test_retry_after_is_bounded(tmp_path):
                 await api.ping()
     assert caught.value.retry_after == 60
     assert await governor.attempts_today() == 1
+
+@pytest.mark.asyncio
+async def test_monthly_budget_utc_calendar_and_restart(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+    from crypto_monitor_bot.clients import governor as governor_module
+
+    path = tmp_path / 'monthly.sqlite'
+    current = [datetime(2026, 1, 31, 23, 58, tzinfo=timezone.utc).timestamp()]
+    monkeypatch.setattr(governor_module.time, 'time', lambda: current[0])
+    first = RequestGovernor(path, requests_per_minute=10, daily_budget=10, monthly_budget=2)
+    await first.initialize()
+    await first.reserve()
+    current[0] += 120
+    reopened = RequestGovernor(path, requests_per_minute=10, daily_budget=10, monthly_budget=2)
+    await reopened.initialize()
+    await reopened.reserve()
+    assert await reopened.attempts_today() == 1
+    current[0] += 120
+    await reopened.reserve()
+    with pytest.raises(RequestBudgetExceeded):
+        await reopened.reserve()
+    current[0] = datetime(2026, 3, 1, tzinfo=timezone.utc).timestamp()
+    await reopened.reserve()
+    assert await reopened.attempts_today() == 1
+
+
+def test_invalid_monthly_budget(tmp_path):
+    with pytest.raises(ValueError):
+        RequestGovernor(tmp_path / 'bad.sqlite', monthly_budget=0)
