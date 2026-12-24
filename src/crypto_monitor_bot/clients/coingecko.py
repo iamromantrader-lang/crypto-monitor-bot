@@ -109,13 +109,18 @@ class CoinGeckoClient:
             raise CoinGeckoResponseError("CoinGecko price response is invalid")
         return data
 
-    async def markets(self, *, currency: str = "usd", per_page: int = 10, page: int = 1) -> list[dict[str, Any]]:
+    async def markets(self, *, currency: str = "usd", per_page: int = 10, page: int = 1, ids: Sequence[str] | None = None) -> list[dict[str, Any]]:
         if not 1 <= per_page <= 250 or page < 1:
             raise ValueError("invalid market page")
-        data = await self._get("/api/v3/coins/markets", {
+        params = {
             "vs_currency": currency, "order": "market_cap_desc", "per_page": per_page,
             "page": page, "sparkline": "false",
-        })
+        }
+        if ids is not None:
+            if not ids:
+                raise ValueError("ids must be nonempty")
+            params["ids"] = ",".join(ids)
+        data = await self._get("/api/v3/coins/markets", params)
         if not isinstance(data, list) or not all(isinstance(v, dict) for v in data):
             raise CoinGeckoResponseError("CoinGecko markets response is invalid")
         return data
